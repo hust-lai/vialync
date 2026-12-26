@@ -17,8 +17,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
+	"github.com/hust-lai/vialync/core/keysig"
 	"github.com/hust-lai/vialync/core/transport"
 )
 
@@ -135,6 +138,23 @@ func loadOrCreateDeviceSigningKeyUnlocked() (ed25519.PrivateKey, ed25519.PublicK
 	}
 	transport.ProtectPrivateFile(p)
 	return priv, append(ed25519.PublicKey(nil), pub...), nil
+}
+
+// SignAutoBindProof signs the account-bound auto-bind statement with this device's Ed25519 signing key.
+// The CP verifies it against the signing anchor registered by this device, so auto-bind no longer needs to
+// rely on the shared Temporary Access Key or on the bind arriving over the agent's registered control link.
+func SignAutoBindProof(deviceID, accountEmail string) (pub []byte, signedAt int64, sig []byte, err error) {
+	email := strings.ToLower(strings.TrimSpace(accountEmail))
+	if email == "" {
+		return nil, 0, nil, fmt.Errorf("account email is required for signed auto-bind")
+	}
+	priv, pub, err := LoadOrCreateDeviceSigningKey()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	signedAt = time.Now().Unix()
+	input := []byte(keysig.DeviceAutoBindInput(strings.TrimSpace(deviceID), email, signedAt))
+	return append([]byte(nil), pub...), signedAt, ed25519.Sign(priv, input), nil
 }
 
 // ResetDeviceSigningKeyCache clears the in-memory signing key so the next LoadOrCreateDeviceSigningKey

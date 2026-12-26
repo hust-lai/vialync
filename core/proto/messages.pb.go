@@ -6973,7 +6973,11 @@ func (x *DeviceSelfDeleteAck) GetError() string {
 type BindDevice struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	DeviceId      string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	AutoBind      bool                   `protobuf:"varint,2,opt,name=auto_bind,json=autoBind,proto3" json:"auto_bind,omitempty"` // true=agent自动绑定(本机设备,标记为auto); false/空=手动bind(标记为manual)
+	AutoBind      bool                   `protobuf:"varint,2,opt,name=auto_bind,json=autoBind,proto3" json:"auto_bind,omitempty"`               // true=agent自动绑定(本机设备,标记为auto); false/空=手动bind(标记为manual)
+	SigningPubkey []byte                 `protobuf:"bytes,3,opt,name=signing_pubkey,json=signingPubkey,proto3" json:"signing_pubkey,omitempty"` // auto_bind 设备签名证明: 设备 Ed25519 公钥(须与注册锚点一致)
+	AccountEmail  string                 `protobuf:"bytes,4,opt,name=account_email,json=accountEmail,proto3" json:"account_email,omitempty"`    // auto_bind 设备签名证明: 目标账号邮箱
+	SignedAt      int64                  `protobuf:"varint,5,opt,name=signed_at,json=signedAt,proto3" json:"signed_at,omitempty"`               // auto_bind 设备签名证明: Unix 秒
+	Signature     []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`                              // auto_bind 设备签名证明: Ed25519(DeviceAutoBindInput)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7020,6 +7024,34 @@ func (x *BindDevice) GetAutoBind() bool {
 		return x.AutoBind
 	}
 	return false
+}
+
+func (x *BindDevice) GetSigningPubkey() []byte {
+	if x != nil {
+		return x.SigningPubkey
+	}
+	return nil
+}
+
+func (x *BindDevice) GetAccountEmail() string {
+	if x != nil {
+		return x.AccountEmail
+	}
+	return ""
+}
+
+func (x *BindDevice) GetSignedAt() int64 {
+	if x != nil {
+		return x.SignedAt
+	}
+	return 0
+}
+
+func (x *BindDevice) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
 }
 
 // BindDeviceAck 绑定响应。
@@ -10349,11 +10381,15 @@ const file_messages_proto_rawDesc = "" +
 	"\tsignature\x18\x05 \x01(\fR\tsignature\"E\n" +
 	"\x13DeviceSelfDeleteAck\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"F\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\xcd\x01\n" +
 	"\n" +
 	"BindDevice\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x1b\n" +
-	"\tauto_bind\x18\x02 \x01(\bR\bautoBind\"`\n" +
+	"\tauto_bind\x18\x02 \x01(\bR\bautoBind\x12%\n" +
+	"\x0esigning_pubkey\x18\x03 \x01(\fR\rsigningPubkey\x12#\n" +
+	"\raccount_email\x18\x04 \x01(\tR\faccountEmail\x12\x1b\n" +
+	"\tsigned_at\x18\x05 \x01(\x03R\bsignedAt\x12\x1c\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\"`\n" +
 	"\rBindDeviceAck\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1f\n" +

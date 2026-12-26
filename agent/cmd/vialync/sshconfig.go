@@ -5,6 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/hust-lai/vialync/agent/internal/agent"
+	"github.com/hust-lai/vialync/core/config"
+	"github.com/hust-lai/vialync/core/cperr"
+	"github.com/hust-lai/vialync/core/log"
+	pb "github.com/hust-lai/vialync/core/proto"
+	"github.com/hust-lai/vialync/core/transport"
+	"github.com/hust-lai/vialync/core/wire"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -14,13 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"github.com/hust-lai/vialync/agent/internal/agent"
-	"github.com/hust-lai/vialync/core/config"
-	"github.com/hust-lai/vialync/core/cperr"
-	"github.com/hust-lai/vialync/core/log"
-	pb "github.com/hust-lai/vialync/core/proto"
-	"github.com/hust-lai/vialync/core/transport"
-	"github.com/hust-lai/vialync/core/wire"
 )
 
 func aliasForDevice(cfg *config.Config, deviceID string) string {
@@ -1069,8 +1069,13 @@ func (bs *bindSession) verifyKey(deviceID, accessKey string) error {
 
 // bindDevice binds the (possibly dashed) device code to the account; returns the controlled end's hostname.
 func (bs *bindSession) bindDevice(deviceID string, autoBind bool) (string, error) {
+	return bs.bindDeviceReq(&pb.BindDevice{DeviceId: NormalizeDeviceID(deviceID), AutoBind: autoBind})
+}
+
+// bindDeviceReq sends one BIND_DEVICE request on this session; auto-bind callers attach the device signature proof.
+func (bs *bindSession) bindDeviceReq(req *pb.BindDevice) (string, error) {
 	var ack pb.BindDeviceAck
-	if err := bs.roundTrip(pb.MessageType_BIND_DEVICE, &pb.BindDevice{DeviceId: NormalizeDeviceID(deviceID), AutoBind: autoBind}, &ack); err != nil {
+	if err := bs.roundTrip(pb.MessageType_BIND_DEVICE, req, &ack); err != nil {
 		return "", err
 	}
 	if !ack.Success {
@@ -1160,20 +1165,24 @@ func bindDevice(cpAddr, deviceID string, autoBind bool) (string, error) {
 		return "", err
 	}
 	defer bs.close()
+	req := &pb.BindDevice{DeviceId: NormalizeDeviceID(deviceID), AutoBind: autoBind}
 	if autoBind {
-		// The CP accepts an auto-bind only from the device's own registered link or after this connection has
-		// proven the device credential. This one-shot session is not the device link, so verify the local Access
-		// Key first (the same proof the manual bind uses) — without it the CP would reject the bind and later
-		// wipe the stale ownership.
-		key := agent.ReadAccessKey()
-		if key == "" {
-			return "", fmt.Errorf("本机尚未生成临时密码，无法自动绑定")
-		}
-		if err := bs.verifyKey(NormalizeDeviceID(deviceID), key); err != nil {
-			return "", fmt.Errorf("自动绑定前校验临时密码失败：%w", err)
+		// The CP accepts an auto-bind from the device's own registered link or with a signature made by this
+		// device's pinned signing key. This one-shot session is not the device link, so attach the signed proof.
+		// The shared Temporary Access Key is deliberately NOT used as ownership proof.
+		pub, signedAt, sig, perr := agent.SignAutoBindProof(req.DeviceId, cfg.Email)
+		if perr != nil {
+			// An already-owned device can still re-assert without the signature (server-side deviceOwnedBy);
+			// log and let the CP decide so existing devices keep working if the proof cannot be produced.
+			log.Warn("auto-bind signing proof unavailable; attempting unsigned re-assert", zap.Error(perr))
+		} else {
+			req.SigningPubkey = pub
+			req.AccountEmail = strings.ToLower(strings.TrimSpace(cfg.Email))
+			req.SignedAt = signedAt
+			req.Signature = sig
 		}
 	}
-	return bs.bindDevice(deviceID, autoBind)
+	return bs.bindDeviceReq(req)
 }
 
 func newUnbindCmd() *cobra.Command {

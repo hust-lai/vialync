@@ -975,6 +975,10 @@ message DeviceSelfDeleteAck {
 message BindDevice {
   string device_id = 1;
   bool auto_bind = 2; // true=agent自动绑定(本机设备,标记为auto); false/空=手动bind(标记为manual)
+  bytes signing_pubkey = 3; // auto_bind 设备签名证明: 设备 Ed25519 公钥(须与注册锚点一致)
+  string account_email = 4; // auto_bind 设备签名证明: 目标账号邮箱
+  int64 signed_at = 5;      // auto_bind 设备签名证明: Unix 秒
+  bytes signature = 6;      // auto_bind 设备签名证明: Ed25519(DeviceAutoBindInput)
 }
 
 // BindDeviceAck 绑定响应。

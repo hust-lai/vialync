@@ -9,6 +9,7 @@ func TestSigningDomainsAreUnambiguous(t *testing.T) {
 		"key_report":        KeyReportInput("d1", "h1", "rotate_24h", "aa", 100, 200),
 		"key_delivery":      KeyDeliveryInput("d1", "r1", "bb", "h1", "cc"),
 		"device_authorize":  DeviceAuthorizeInput("d1", "a@b.c", 200),
+		"device_auto_bind":  DeviceAutoBindInput("d1", "a@b.c", 200),
 		"device_unauth":     DeviceUnauthorizeInput("d1", 200),
 		"device_selfdelete": DeviceSelfDeleteInput("d1", 200),
 	}

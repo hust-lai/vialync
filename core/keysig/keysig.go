@@ -52,6 +52,14 @@ func DeviceAuthorizeInput(deviceID, accountEmail string, signedAt int64) string 
 	return fmt.Sprintf("device_authorize|%s|%s|%d", esc(deviceID), esc(accountEmail), signedAt)
 }
 
+// DeviceAutoBindInput builds the normalized signing domain for auto-bind (UTF-8, | delimited).
+// The device signs (device_id, account_email, signed_at) with its pinned signing key so the CP can accept an
+// auto-bind from the agent's one-shot authenticated connection without trusting the shared Temporary Access Key.
+func DeviceAutoBindInput(deviceID, accountEmail string, signedAt int64) string {
+	email := strings.ToLower(strings.TrimSpace(accountEmail))
+	return fmt.Sprintf("device_auto_bind|%s|%s|%d", esc(strings.TrimSpace(deviceID)), esc(email), signedAt)
+}
+
 // DeviceUnauthorizeInput builds the normalized signing domain for DEVICE_UNAUTHORIZE (UTF-8, | delimited).
 // Same rationale as DeviceAuthorizeInput, for the device root revoking its own authorization.
 func DeviceUnauthorizeInput(deviceID string, signedAt int64) string {

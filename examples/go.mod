@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/flynn/noise v1.1.0
-	github.com/hust-lai/vialync/core v0.0.0-20261213121306-ed04c1c78403
+	github.com/hust-lai/vialync/core v0.0.0-20261226034505-63ed734943bb
 	github.com/pion/stun/v3 v3.1.7
 	github.com/quic-go/quic-go v0.61.0
 )

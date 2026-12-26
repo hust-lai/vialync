@@ -1,0 +1,31 @@
+# Keep CI dependencies on reviewed, reproducible versions (AGENT-P3-02).
+# - github-actions: bumps the pinned commit SHA and its `# vX` comment.
+# - gomod in /tools: bumps the audited gosec module + go.sum checksums.
+# Only one grouped PR per ecosystem is open at a time, so upgrades stay reviewable.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+      - ci
+
+  - package-ecosystem: gomod
+    directory: "/tools"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      tooling:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+      - ci

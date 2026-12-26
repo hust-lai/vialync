@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-Android-12 full-backup rules: exclude all of filesDir (identity/token/forwards
+     store). A new device must generate its own identity and re-pair; see
+     res/xml/data_extraction_rules.xml for the Android 12+ counterpart. -->
+<full-backup-content>
+    <exclude domain="file" path="." />
+</full-backup-content>

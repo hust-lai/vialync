@@ -1,0 +1,88 @@
+# ===== 私有内容防线(保留规则防止同名目录误提交) =====
+# 公开用户文档放在 docs/(使用说明/安全模型)
+# 内部集成测试不应提交
+dev-tests/
+# 闭源服务端模块单独仓库管理,不进公开仓库
+relay/
+# 本地密钥/证书工作目录绝不能入库
+secrets/
+
+# ===== Go 构建产物 =====
+bin/
+dist/
+_tmpdist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.tar.gz
+*.zip
+# 本地根目录编译出的 CLI 二进制(go build -o vialync .)
+# 注意:用 /vialync 限定根目录,避免裸词误匹配 agent/cmd/vialync/ 源码目录,
+# 否则新建的 agent 源文件(scp.go 等)会被误忽略而无法纳入版本管理。
+/vialync
+# agent 子目录编译出的二进制与本地临时文件
+agent/vialync
+query
+# Windows 资源对象(由 go generate/rsrc 生成,可重新生成)
+*.syso
+
+# ===== Android 构建产物与本地配置(android/) =====
+android/.gradle/
+android/.kotlin/
+android/**/build/
+android/app/libs/
+local.properties
+*.apk
+*.aab
+*.aar
+# 签名密钥绝不入库
+*.keystore
+*.jks
+
+# ===== 本地工具/IDE 状态 =====
+.trae/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== Go 覆盖率/性能 =====
+coverage.out
+*.cov
+*.prof
+
+# ===== 数据库文件(本地 SQLite) =====
+*.sqlite
+*.sqlite3
+*.db
+
+# ===== Go 工作区文件(本地开发用) =====
+go.work
+go.work.sum
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+
+# ===== TLS/SSL 证书 =====
+*.crt
+*.p12
+*.pfx
+*.cert
+
+# ===== 环境配置(可能含密钥) =====
+.env
+.env.local
+*.pem
+*.key
+
+# ===== 发布脚本的本地默认发布目标(含自建源 SSH 主机,不进公开仓库) =====
+scripts/publish-release.local.ps1
+
+# ===== 调试日志/临时目录 =====
+*.log
+tmp/

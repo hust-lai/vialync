@@ -1,0 +1,26 @@
+# vialync-tray.service - 已废弃的旧版用户级托盘单元（DEPRECATED / DO NOT ENABLE）
+#
+# 【已废弃，请勿启用 / DEPRECATED, DO NOT ENABLE】
+# 当前托盘由 root 系统服务 vialyncd 按活动图形会话统一拉起和停止。
+# 不要再启用本单元，也不要同时保留旧的 XDG autostart，否则可能出现重复托盘。
+# 新版 install.sh 会按账号 best-effort 停用并删除旧 unit/autostart；本文件仅留作
+# 旧版本参考，不再由安装器安装。请勿执行 loginctl enable-linger。
+#
+# 历史说明：核心 agent 由系统服务 vialyncd 承担（开机自启、无需登录）；
+# 旧托盘读取 ~/.vialync 中的识别码/状态进行展示，不参与 SSH/CP 连接。
+#
+# 占位符（仅供旧模板参考）:
+#   @BIN@    vialync 二进制路径(默认 /usr/local/bin/vialync)
+
+[Unit]
+Description=vialync Agent 托盘伴生进程(登录后显示图标与连接提示)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BIN@ tray
+Restart=on-failure
+RestartSec=3
+
+# [Install] 已移除：废弃单元不应再被 enable。
+# WantedBy=default.target

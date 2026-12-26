@@ -1,0 +1,3 @@
+# Go 源码统一使用 LF：换行符会进入编译输入的哈希，不同 checkout（如 Windows 上
+# core.autocrlf=true 会转成 CRLF）会导致同一提交产出不同的二进制，破坏可复现构建。
+*.go text eol=lf

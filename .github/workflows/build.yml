@@ -1,0 +1,683 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+# The module path is github.com/hust-lai/vialync/* and the repository is private until launch, so
+# Go must fetch it directly (no public proxy, no sumdb) with credentials. Jobs that run Go add a
+# NETRC step from the workflow token; local builds use GOAUTH=git or ~/.netrc (see README).
+env:
+  GOPRIVATE: github.com/hust-lai
+  GONOSUMDB: github.com/hust-lai
+
+jobs:
+  # 门禁(AGENT-P3-02)：第三方 Action 必须固定到审核过的 40 位 commit SHA 并保留版本注释，
+  # gosec 必须来自 tools 模块的精确版本与已审核校验和。出现可变标签/@latest 时，
+  # 在构建/发布任何资产之前直接失败。
+  ci-pins:
+    name: CI dependency pin check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify pinned actions + audited gosec
+        run: bash scripts/ci/check-ci-pins.sh
+
+  # L04: installer and legacy tray migration checks are fully offline; fakes and
+  # temporary homes ensure this never touches real accounts or user managers.
+  linux-installer-tests:
+    name: Linux installer offline tests
+    needs: ci-pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Bash syntax
+        run: bash -n scripts/install.sh scripts/ci/test-install-verify.sh scripts/ci/test-linux-tray-migration.sh
+
+      - name: Signed-manifest verification regression tests
+        run: bash scripts/ci/test-install-verify.sh
+
+      - name: Legacy tray migration and systemd unit tests
+        run: bash scripts/ci/test-linux-tray-migration.sh
+
+  # ANDROID-P2-08: dependency verification + locking are enforced on a cold cache, then the same
+  # resolution is replayed offline. The job deliberately stops at dependency resolution until the
+  # gomobile core.aar is built in CI (P2-13/P3-05); libs/core.aar is gitignored and is not covered
+  # by Gradle verification, so it needs its own hash gate before APK builds can run here.
+  android-dependency-gate:
+    name: Android dependency verification
+    needs: ci-pins
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Pin JDK for Gradle and AAR
+        run: |
+          # The image's default JDK may be newer than Gradle 8.14 supports; pin the exact major from
+          # android/toolchain.env and verify javac before the AAR provenance record can claim it.
+          want="$(sed -n 's/^JDK_MAJOR=//p' "$GITHUB_WORKSPACE/android/toolchain.env" | tr -d '\r')"
+          java_home_var="JAVA_HOME_${want}_X64"
+          if [ -z "$want" ] || [ -z "${!java_home_var:-}" ]; then
+            echo "::error::JDK_MAJOR=$want or $java_home_var is missing"
+            exit 1
+          fi
+          java_home="${!java_home_var}"
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          actual="$("$java_home/bin/javac" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
+          if [ "$actual" != "$want" ]; then
+            echo "::error::javac major $actual does not match pinned JDK $want"
+            exit 1
+          fi
+          "${JAVA_HOME_17_X64}/bin/java" -version
+
+      - name: Verify Gradle wrapper JAR
+        run: |
+          # Tolerate a BOM / CRLF / padding in the checksum file: a UTF-8 BOM makes sha256sum abort with
+          # "no properly formatted checksum lines found", which is what silently broke this gate before.
+          expected="$(tr -d '\r' < gradle/wrapper/gradle-wrapper.jar.sha256 | sed 's/^[^0-9a-f]*//' | head -c 64)"
+          echo "${expected}  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      - name: Resolve dependencies on a cold cache (checksums + locks)
+        run: ./gradlew :app:dependencies --no-daemon --console=plain --stacktrace
+
+      - name: Replay resolution offline
+        run: ./gradlew :app:dependencies --offline --no-daemon --console=plain
+
+  # ANDROID-P2-13 / P3-05: build the pinned AAR and run the release gate (unit tests for both
+  # variants, lintRelease, assembleRelease, AAR provenance, ABI and exported-component checks).
+  # Device instrumentation is executed manually with `adb shell am instrument` on a real device,
+  # because this workflow has no emulator runner.
+  android-release-gate:
+    name: Android release gate
+    needs: ci-pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Pin JDK for Gradle and AAR
+        run: |
+          want="$(sed -n 's/^JDK_MAJOR=//p' android/toolchain.env | tr -d '\r')"
+          java_home_var="JAVA_HOME_${want}_X64"
+          java_home="${!java_home_var:-}"
+          if [ -z "$want" ] || [ -z "$java_home" ]; then
+            echo "::error::JDK_MAJOR=$want or $java_home_var is missing"
+            exit 1
+          fi
+          actual="$("$java_home/bin/javac" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
+          if [ "$actual" != "$want" ]; then
+            echo "::error::javac major $actual does not match pinned JDK $want"
+            exit 1
+          fi
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          "$java_home/bin/java" -version
+
+      - name: Configure Go auth for private modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'machine github.com\n  login x-access-token\n  password %s\n' "$GH_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Install pinned Go build tools
+        run: |
+          set -euo pipefail
+          # AGENT-P3-02: build tooling is pinned in tools/go.mod (no mutable '@version' installs).
+          # toolchain.env must agree so the AAR provenance record stays meaningful.
+          want="$(grep '^GOMOBILE_VERSION=' android/toolchain.env | cut -d= -f2)"
+          got="$(awk '$1=="golang.org/x/mobile"{print $2}' tools/go.mod)"
+          if [ "$want" != "$got" ]; then
+            echo "::error::tools/go.mod pins golang.org/x/mobile $got but android/toolchain.env wants $want"
+            exit 1
+          fi
+          go -C tools install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+
+      - name: Install pinned NDK
+        run: |
+          set -euo pipefail
+          ndk="$(grep '^ANDROID_NDK=' android/toolchain.env | cut -d= -f2)"
+          # `yes` dies of SIGPIPE as soon as sdkmanager stops reading; with pipefail that failed the step
+          # even when the NDK installed successfully. Drop pipefail for this pipeline so the exit status
+          # that decides the step is sdkmanager's own.
+          set +o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk}" >/dev/null
+          set -o pipefail
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk}" >> "$GITHUB_ENV"
+
+      - name: Build AAR with provenance and two-worktree reproducibility check
+        shell: pwsh
+        env:
+          GOWORK: 'off'
+        run: ./android/build-aar.ps1 -ReproducibleCheck
+
+      - name: Release gate
+        shell: pwsh
+        run: ./android/scripts/release-gate.ps1
+
+  build-agent:
+    name: Build agent (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: ci-pins
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+        goarch: [amd64, arm64, arm]
+        exclude:
+          # Windows 仅发布 amd64(ARM 需求出现后再加)
+          - goos: windows
+            goarch: arm64   # Go 支持 windows/arm64,但 Windows on ARM 设备少见,暂不发布
+          - goos: windows
+            goarch: arm     # Go 不支持 windows/arm(无 32 位 Windows ARM)
+          # darwin arm = 32 位 ARMV,无此形态;macOS ARM 桌面统一为 arm64(Apple Silicon)
+          - goos: darwin
+            goarch: arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure Go auth for private modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'machine github.com\n  login x-access-token\n  password %s\n' "$GH_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: 计算版本号(用 git tag,回退为 commit 短哈希)
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/}"
+          else
+            ver="$(git rev-parse --short HEAD)"
+          fi
+          echo "version=${ver}" >> $GITHUB_OUTPUT
+
+      - name: Install pinned Go build tools
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        run: go -C tools install github.com/tc-hib/go-winres
+
+      - name: 生成 Windows 资源（图标/版本）
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        working-directory: agent/cmd/vialync
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          # .syso 是生成物（.gitignore），必须在构建前按当前版本生成，否则会缺少图标/版本信息。
+          num="${VER#v}"; num="${num%%-*}"
+          IFS='.' read -r a b c <<< "$num"
+          quad="${a:-0}.${b:-0}.${c:-0}.0"
+          go-winres simply --arch amd64 --out winres --manifest cli \
+            --product-name vialync --product-version "$quad" --file-version "$quad" \
+            --file-description "vialync remote SSH agent" --original-filename vialync.exe \
+            --icon ../../internal/agent/icon.ico
+
+      - name: Build agent binary
+        working-directory: agent
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          # CGO_ENABLED=0: 纯 Go 静态编译,无 C 依赖,跨平台部署最简单
+          CGO_ENABLED: '0'
+          VER: ${{ steps.version.outputs.version }}
+          # P0-1① 离线签名校验公钥: 由仓库变量注入(公开,非密钥)。为空则该构建不启用签名强校验,
+          # 更新仍走(以 GitHub 为权威的)未签名 .sha256 校验。
+          PUB: ${{ vars.VIALYNC_UPDATE_PUB_B64 }}
+        run: |
+          mkdir -p ../dist
+          ext=""
+          if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
+          # GOARCH=arm 即 32 位 ARM,需显式指定 ARMv7(GOARM=7),发布文件名用 armv7 更直观。
+          # 与 install.sh / `vialync update`(assetFilenameForThisGo) 的 "armv7" 命名保持一致。
+          arch_token="${GOARCH}"
+          if [ "$GOARCH" = "arm" ]; then
+            export GOARM=7
+            arch_token="armv7"
+          fi
+          # 公开仓库只发 agent (vialync 二进制);relay 走私有渠道单独分发。
+          # -ldflags="-s -w -X main.Version=${VER}": 去除调试信息并注入版本号(供 update 自检)。
+          # -X main.updatePubKeyB64=${PUB}: 注入内嵌校验公钥(P0-1①);PUB 为空不影响构建。
+          ldflags="-s -w -X main.Version=${VER}"
+          if [ -n "${PUB}" ]; then
+            ldflags="${ldflags} -X main.updatePubKeyB64=${PUB}"
+          fi
+          go build \
+            -ldflags="${ldflags}" \
+            -o "../dist/vialync-${GOOS}-${arch_token}${ext}" \
+            "./cmd/vialync"
+          echo "Built vialync-${GOOS}-${arch_token}${ext} (${VER})"
+
+          # 生成 sha256 校验文件, install.sh / update 会校验
+          ( cd ../dist && sha256sum "vialync-${GOOS}-${arch_token}${ext}" > "vialync-${GOOS}-${arch_token}${ext}.sha256" )
+
+      - name: Upload artifacts
+        # 只有 tag 发布的 windows-installer/release 会消费这些产物；普通 main/PR 构建不上传，
+        # 避免每次 push 的 6 份 artifact 长期占用 Actions 存储配额。
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vialync-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          retention-days: 3
+
+  # 跨架构冒烟测试：覆盖本地没有真机的平台组合。
+  #  - macOS arm64：GitHub 提供原生 Apple Silicon runner(macos-14),真跑
+  #  - Linux armv7：x86 runner 上通过 QEMU 用户态仿真执行 arm 二进制, 验证能在 ARMv7 上启动
+  # 目的在于发布前确认"二进制能在对应 CPU 架构上执行"(版本/启动/帮助),避免发布不可运行的产物。
+  smoke-test:
+    name: Smoke (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: ci-pins
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: agent
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS arm64 runners resolve to a larger-runner configuration that this private repository
+          # cannot use ("The configuration 'macos-14-arm64-us-xl' is not supported"), so the darwin
+          # smoke step is skipped here; build-agent still cross-compiles darwin/amd64+arm64.
+          # ubuntu-22.04 still ships qemu-user-static; ubuntu-24.04 has no installation candidate.
+          - os: ubuntu-22.04 # x86_64 + QEMU 仿真跑 32 位 ARMv7
+            goos: linux
+            goarch: arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure Go auth for private modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'machine github.com\n  login x-access-token\n  password %s\n' "$GH_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      # Linux armv7 用 QEMU 用户态仿真;装好 qemu-arm-static 后可直接解释执行 arm 二进制
+      - name: 安装 QEMU 用户态仿真(仅 Linux armv7)
+        if: matrix.goarch == 'arm'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+
+      - name: 交叉编译冒烟二进制
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          GOARM: '7'  # 仅 GOARCH=arm 生效,即 ARMv7;arm64/amd64 忽略
+        run: |
+          mkdir -p ../bin
+          go build -o ../bin/vialync ./cmd/vialync
+          echo "--- built binary ---"
+          file ../bin/vialync || true
+
+      - name: 运行冒烟(version + --help)
+        run: |
+          # arm(GOARCH=arm)需要 qemu-arm(32位);aarch64 才用 qemu-aarch64,此处只需 arm
+          if [ "${{ matrix.goarch }}" = "arm" ]; then
+            qemu-arm-static ../bin/vialync version
+            qemu-arm-static ../bin/vialync --help >/dev/null
+          else
+            ../bin/vialync version
+            ../bin/vialync --help >/dev/null
+          fi
+          echo "smoke OK: ${{ matrix.goos }}/${{ matrix.goarch }}"
+
+  # CI 门禁(必须通过):go vet + go test -race + gosec 高严重度静态扫描。
+  # 覆盖客户端模块(core/agent/examples/android/goclient)。各模块按固定版本拉取依赖,
+  # 故使用 GOWORK=off 并在任务内配置 GitHub 凭证,避免依赖未提交的 go.work。
+  quality-gate:
+    name: Quality gate (vet + race + gosec)
+    needs: ci-pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure Go auth for private modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'machine github.com\n  login x-access-token\n  password %s\n' "$GH_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: go vet + go test -race (per module)
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          for mod in core agent examples android/goclient; do
+            echo "== module: ${mod} =="
+            ( cd "$mod" && go vet ./... )
+            ( cd "$mod" && go test -race ./... )
+          done
+
+      # Generated protobuf code must match messages.proto. The script builds protoc-gen-go from
+      # core/go.mod and runs a pinned buf version, so this also fails on an unpinned/manual edit.
+      - name: Verify generated proto is up to date
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          bash scripts/gen-proto.sh
+          git diff --exit-code -- core/proto/messages.pb.go
+
+      - name: Build audited gosec (pinned tools module)
+        env:
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          # 精确版本 + 校验和由 tools/go.mod / tools/go.sum 固定；ci-pins 已在构建资产前核对，
+          # 这里不再使用可变的 @latest(AGENT-P3-02)。
+          ( cd tools && go build -o "${RUNNER_TEMP}/gosec" github.com/securego/gosec/v2/cmd/gosec )
+
+      - name: gosec static scan (high severity, per module)
+        env:
+          GOWORK: 'off'
+          GOSEC_BIN: ${{ runner.temp }}/gosec
+        run: |
+          set -euo pipefail
+          # 排除 gosec 高噪声的 taint/int 溢出族(G115/G702/G703/G704)——它们对 exec.Command-with-argv、
+          # 固定配置路径、int->uint32 的良性转换误报;排除后剩下的 high 发现才有实际价值。源码里的刻意为
+          # 之(如 QUIC 传输层跳过证书校验,身份由 Noise TOFU 承担)已用 #nosec 标注。
+          for mod in core agent examples android/goclient; do
+            echo "== gosec: ${mod} =="
+            ( cd "$mod" && "$GOSEC_BIN" -severity high -confidence medium -exclude=G115,G702,G703,G704 ./... )
+          done
+
+  # Windows 安装向导(Inno Setup)。仅在打 v* 标签时构建 setup.exe,并入该次 Release。
+  # 薄壳策略:安装器以 Administrator 运行,调用现有 `vialync install` 完成机器级安装
+  # (复制到 %ProgramData%\vialync / 机器级 PATH / vialyncd 服务)。源码在 scripts/windows/vialync.iss。
+  windows-installer:
+    name: Windows installer (Inno Setup)
+    needs: build-agent
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: 下载 windows/amd64 agent 产物
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vialync-agent-windows-amd64
+          path: _agent/
+          merge-multiple: true
+
+      - name: 安装 Inno Setup 6
+        shell: pwsh
+        run: |
+          winget install --id JRSoftware.InnoSetup -e `
+            --accept-package-agreements --accept-source-agreements `
+            --disable-interactivity --silent
+
+      # AGENT-P1-08: import the code-signing cert (if configured) into the runner's CurrentUser\My store
+      # so build-installer.ps1 can sign the core EXE and Inno can sign setup.exe + unins000.exe. A
+      # configured thumbprint with no matching cert (or a thumbprint mismatch) fails the job —
+      # half-configured signing is a release error. Fully unconfigured ships unsigned (dev stopgap);
+      # install.ps1 still rejects an unsigned setup.exe, so formal releases must provision a cert.
+      - name: 导入 Authenticode 代码签名证书 (AGENT-P1-08)
+        shell: pwsh
+        env:
+          CERT_PFX_B64: ${{ secrets.VIALYNC_WINDOWS_CERT_PFX_B64 }}
+          CERT_PWD: ${{ secrets.VIALYNC_WINDOWS_CERT_PASSWORD }}
+          WANT_THUMBPRINT: ${{ vars.VIALYNC_RELEASE_CERT_THUMBPRINT }}
+        run: |
+          if (-not $env:CERT_PFX_B64) {
+            Write-Warning "未配置 VIALYNC_WINDOWS_CERT_PFX_B64；将产出未签名安装器。install.ps1 会拒绝未签名 setup.exe，正式发布前必须配置代码签名证书。"
+            exit 0
+          }
+          $bytes = [Convert]::FromBase64String($env:CERT_PFX_B64)
+          $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+          $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:CERT_PWD, $flags)
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+          $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+          $store.Add($pfx)
+          $store.Close()
+          if ($env:WANT_THUMBPRINT -and $pfx.Thumbprint -ne $env:WANT_THUMBPRINT) {
+            Write-Error "导入证书指纹 $($pfx.Thumbprint) 与 vars.VIALYNC_RELEASE_CERT_THUMBPRINT ($env:WANT_THUMBPRINT) 不一致；停止发布。"
+            exit 1
+          }
+          Write-Host "已导入代码签名证书：$($pfx.Subject) (thumbprint=$($pfx.Thumbprint))"
+
+      - name: 构建安装器
+        shell: pwsh
+        env:
+          VIALYNC_WINDOWS_CERT_THUMBPRINT: ${{ vars.VIALYNC_RELEASE_CERT_THUMBPRINT }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag -replace '^v', ''
+          .\scripts\build-installer.ps1 -Version $ver -Exe ".\_agent\vialync-windows-amd64.exe"
+
+      # AGENT-P1-08: verify the shipped setup.exe carries a valid Authenticode signature from the pinned
+      # publisher / thumbprint BEFORE it is uploaded to the release. A missing or wrong signature fails
+      # the job, so a compromised build/signing step cannot ship an installer that install.ps1 would
+      # reject (or, worse, that a user would run). signtool verify /pa is also run inside build-installer.ps1.
+      - name: 验证 setup.exe Authenticode 签名 (AGENT-P1-08)
+        shell: pwsh
+        env:
+          WANT_PUBLISHER: ${{ vars.VIALYNC_RELEASE_PUBLISHER }}
+          WANT_THUMBPRINT: ${{ vars.VIALYNC_RELEASE_CERT_THUMBPRINT }}
+        run: |
+          $setup = Get-ChildItem -Path bin -Filter 'vialync-setup-*.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Error "未找到 vialync-setup-*.exe"; exit 1 }
+          if (-not $env:WANT_THUMBPRINT) {
+            Write-Warning "未配置 VIALYNC_RELEASE_CERT_THUMBPRINT；跳过 Authenticode 验证（正式发布前必须配置证书，否则 install.ps1 会拒绝未签名 setup.exe）。"
+            exit 0
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $setup.FullName
+          if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+            Write-Error "setup.exe 签名无效：$($sig.Status) — $($sig.StatusMessage)"; exit 1
+          }
+          $pub = if ($env:WANT_PUBLISHER) { $env:WANT_PUBLISHER } else { 'Vialync' }
+          if ($sig.SignerCertificate.Subject -notlike "*$pub*") {
+            Write-Error "签名者不匹配：期望包含 '$pub'，实际 '$($sig.SignerCertificate.Subject)'"; exit 1
+          }
+          if ($sig.SignerCertificate.Thumbprint -ne $env:WANT_THUMBPRINT) {
+            Write-Error "指纹不匹配：期望 $env:WANT_THUMBPRINT，实际 $($sig.SignerCertificate.Thumbprint)"; exit 1
+          }
+          Write-Host "Authenticode 验证通过：$($sig.SignerCertificate.Subject) / $($sig.SignerCertificate.Thumbprint)"
+
+      - name: 上传安装器 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vialync-windows-installer
+          path: bin/vialync-setup-*
+          retention-days: 3
+
+  release:
+    name: Release
+    # Android is not a release asset, but a tag must not publish desktop/installer artifacts when the
+    # pinned AAR reproducibility or Android release gate has failed.
+    needs: [build-agent, windows-installer, android-release-gate]
+    # 仅在推送 v* 标签时创建 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure Go auth for private modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'machine github.com\n  login x-access-token\n  password %s\n' "$GH_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Download all agent artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: 附带 install.sh / install.ps1 到 Release（注入固定发布公钥）
+        env:
+          PUB: ${{ vars.VIALYNC_UPDATE_PUB_B64 }}
+          WIN_PUB: ${{ vars.VIALYNC_RELEASE_PUBLISHER }}
+          WIN_TP: ${{ vars.VIALYNC_RELEASE_CERT_THUMBPRINT }}
+        run: |
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          # AGENT-P1-08: pin the release public key into the shipped install scripts so verification is
+          # against a pre-trusted key, not one fetched from the (potentially compromised) download channel.
+          # The placeholder @VIALYNC_RELEASE_PUBKEY@ is replaced at publish time; if PUB is unset it stays
+          # and the scripts refuse non-local installs (key rotation must be pre-provisioned, never ad-hoc).
+          if [ -n "${PUB}" ]; then
+            # Only the assignment line may be replaced. A global replace also rewrites the
+            # "still the placeholder?" guard in scripts/install.sh (and its error text), so the guard
+            # would compare the real key against itself and refuse every network install.
+            sed -i "s|^RELEASE_PUB_KEY='@VIALYNC_RELEASE_PUBKEY@'|RELEASE_PUB_KEY='${PUB}'|" dist/install.sh
+            grep -q "^RELEASE_PUB_KEY='${PUB}'" dist/install.sh || {
+              echo "::error::未能把发布公钥注入 install.sh（RELEASE_PUB_KEY 赋值行不匹配）"; exit 1;
+            }
+          else
+            echo "::warning::VIALYNC_UPDATE_PUB_B64 未配置；install.sh/install.ps1 将保留未替换的公钥占位符并拒绝非本地安装。"
+          fi
+          # AGENT-P1-08: pin the Authenticode publisher / thumbprint into install.ps1 so its first-install
+          # Authenticode check (Test-ReleaseAuthenticode) is bound to the real release cert — a compromised
+          # mirror cannot substitute a differently-signed setup.exe. install.ps1 defaults publisher to
+          # 'Vialync' and skips the thumbprint check when the placeholder is unset, but formal releases
+          # inject the real values. Injected before the manifest is generated, so these are covered by the
+          # signed checksums.txt.
+          if [ -n "${WIN_PUB}" ]; then
+            sed -i "s|@VIALYNC_RELEASE_PUBLISHER@|${WIN_PUB}|g" dist/install.ps1
+          fi
+          if [ -n "${WIN_TP}" ]; then
+            sed -i "s|@VIALYNC_RELEASE_CERT_THUMBPRINT@|${WIN_TP}|g" dist/install.ps1
+          fi
+          # 逐文件 .sha256 旁车供人工/外部校验，必须在所有占位符注入之后生成，否则记录的是注入前
+          # 的脚本哈希，与发布出去的 install.sh/install.ps1 对不上（客户端安装不依赖它，走的是签名
+          # 后的 checksums.txt）。
+          ( cd dist && sha256sum install.sh > install.sh.sha256 && sha256sum install.ps1 > install.ps1.sha256 )
+
+      # P0-1① / AGENT-P1-08: build the v1 release manifest (header binds release + key_id; entries bind
+      # sha256 + name + size) and sign it with the release key. The embedded client verifies the signature
+      # against its pre-trusted key set and rejects any manifest whose key_id is not trusted, so the download
+      # source cannot rotate the signing key unilaterally. A transitional PREV_KEY produces checksums.txt.sig.alt.
+      - name: 生成并签名 v1 校验清单 (P0-1① / AGENT-P1-08)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: agent
+        env:
+          SIGN_KEY: ${{ secrets.VIALYNC_UPDATE_SIGN_KEY }}
+          PUB: ${{ vars.VIALYNC_UPDATE_PUB_B64 }}
+          PREV_KEY: ${{ secrets.VIALYNC_UPDATE_SIGN_KEY_PREV }}
+        run: |
+          dist="../dist"
+          ver="${{ github.ref_name }}"
+          # Expected release assets must be present (install scripts + at least one vialync-* binary).
+          test -f "$dist/install.sh" && test -f "$dist/install.ps1"
+          ls "$dist"/vialync-* >/dev/null
+          # PRIVATE-P2-05: a tagged release is always signed. Half-configured or unconfigured signing is a
+          # release error, not a warning: shipping an unsigned manifest would silently put clients back on
+          # the unauthenticated .sha256 path.
+          if [ -z "${SIGN_KEY}" ] || [ -z "${PUB}" ]; then
+            echo "::error::正式发布必须同时配置 VIALYNC_UPDATE_SIGN_KEY 与 VIALYNC_UPDATE_PUB_B64；未签名清单不得进入 Release。"
+            exit 1
+          fi
+          printf '%s' "${SIGN_KEY}" > .signkey
+          args=(-manifest -release "${ver}" -key .signkey -dir "$dist" -out "$dist/checksums.txt")
+          if [ -n "${PREV_KEY}" ]; then
+            printf '%s' "${PREV_KEY}" > .prevkey
+            args+=(-prev-key .prevkey)
+          fi
+          go run ./cmd/vialync-sign "${args[@]}"
+          rm -f .signkey .prevkey
+          test -f "$dist/checksums.txt" && test -f "$dist/checksums.txt.sig"
+
+      # N8:签名配置就绪门禁。若仓库变量已注入内嵌公钥(VIALYNC_UPDATE_PUB_B64)但私钥未签名出 .sig,
+      # 说明签名防线处于休眠(发布侧与客户端侧不一致)——这是发布配置错误,直接让本次 Release 构建失败。
+      - name: 校验签名配置就绪 (N8)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # PRIVATE-P2-05: a tagged release must always carry a signed manifest.
+          if [ ! -f "dist/checksums.txt.sig" ]; then
+            echo "::error::正式 Release 缺少 dist/checksums.txt.sig；必须配置 VIALYNC_UPDATE_PUB_B64 与 VIALYNC_UPDATE_SIGN_KEY 后再发布。"
+            exit 1
+          fi
+          # AGENT-P1-08: the v1 manifest header must bind the release tag (a manifest for a
+          # different release must never be shipped for this tag).
+          head -n1 dist/checksums.txt | grep -q "release=${{ github.ref_name }}" || {
+            echo "::error::checksums.txt 的 release 与 tag 不一致。"
+            exit 1
+          }
+
+      # 自建/镜像源元数据 latest.json：国内用户把 <base>/latest.json 与 <base>/v<ver>/ 下的产物一起发布后，
+      # `vialync update` 即可在不访问 GitHub 的情况下完成版本发现、下载与校验。assets 为“文件名 -> sha256”。
+      - name: 生成自建源元数据 latest.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd dist
+          ver="${{ github.ref_name }}"
+          verdir="v${ver#v}"
+          python3 - "$ver" "$verdir" <<'PY'
+          import hashlib, json, os, re, sys
+          ver, verdir = sys.argv[1], sys.argv[2]
+          assets = {}
+          for fn in sorted(os.listdir(".")):
+              if fn.startswith("vialync-") and not fn.endswith(".sha256"):
+                  with open(fn, "rb") as fh:
+                      assets[fn] = hashlib.sha256(fh.read()).hexdigest()
+          doc = {"version": ver, "assets": assets, "checksums": f"{verdir}/checksums.txt"}
+          # AGENT-P1-08: expose the v1 manifest header's release + key_id so installers/clients can cross-check
+          # the bound release and the signing key id against their pre-trusted set before downloading anything.
+          if os.path.exists("checksums.txt"):
+              with open("checksums.txt", "rb") as fh:
+                  first = fh.readline().decode("utf-8", "replace").strip()
+              m = re.search(r"key_id=([0-9a-f]+)", first)
+              if m:
+                  doc["checksums_key_id"] = m.group(1)
+              m = re.search(r"release=(\S+)", first)
+              if m:
+                  doc["checksums_release"] = m.group(1)
+          # Only advertise a signature path when the release actually produced it (advertising a missing .sig
+          # would make a signed client fail closed).
+          if os.path.exists("checksums.txt.sig"):
+              doc["checksums_sig"] = f"{verdir}/checksums.txt.sig"
+          if os.path.exists("checksums.txt.sig.alt"):
+              doc["checksums_sig_alt"] = f"{verdir}/checksums.txt.sig.alt"
+          with open("latest.json", "w") as fh:
+              json.dump(doc, fh, ensure_ascii=False, indent=2)
+              fh.write("\n")
+          print(json.dumps(doc, ensure_ascii=False, indent=2))
+          PY
+
+      - name: List release files
+        run: ls -la dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') }}

@@ -1,0 +1,44 @@
+# vialyncd.service - systemd 服务模板
+#
+# 由 scripts/install.sh 根据用户输入替换占位符后安装到
+# /etc/systemd/system/vialyncd.service。不要手动修改占位符。
+#
+# 占位符:
+#   @EXTRA_ARGS@   额外启动参数(如 --key-rotation=24h,可空)
+#   @USER_LINE@    `User=<安装用户>`(通过 sudo 安装时);root 安装时为空行
+#   @HOME@         agent 运行用户的 HOME(如 /home/user;root 安装时 /root)
+#
+# 服务名统一为 vialyncd(区别于二进制名 vialync):ExecStart 保持调用 `vialync up` 前台常驻。
+#
+# 注意:ExecStart 不写死 --cp。Control Plane 由 agent 从 ~/.vialync/config.yaml 的
+# control_plane / control_plane_candidates 解析,并随 CP 注册时广播的权威列表自动切换。
+# 这样后续迁移 CP 域名无需重装或改服务文件——只要 client 还能连上候选地址里的任意一个,
+# 就会自动更新并连到新 CP。
+
+[Unit]
+Description=vialync Agent (远程SSH被控端)
+After=network.target sshd.service dbus.service systemd-logind.service
+# 弱依赖（Wants，不是 Requires）：logind/D-Bus 只用于会话发现；
+# 它们故障或启动失败不得阻止核心 Agent、SSH 与 CP 主链路。
+Wants=systemd-logind.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+@USER_LINE@
+# 此 HOME 仅用于 root 系统服务兼容；托盘和用户文件 worker 必须使用目标账号的
+# HOME、UID/GID 与 XDG_RUNTIME_DIR，不得沿用 /root，也不启用 enable-linger。
+Environment=HOME=@HOME@
+ExecStart=/usr/local/bin/vialync up --tunnel=:8443 --sshd=localhost:22@EXTRA_ARGS@
+# Restart=on-failure:崩溃/被 kill 仍自动拉起;但 agent 收到托盘 Quit 的"自停请求"后会干净退出
+# (exit code 0),on-failure 不会把它重新拉起——这样托盘退出才能真正停掉 agent。
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+# 给主 Agent 20s 清理受管托盘；KillMode=mixed 先向主进程发 SIGTERM，
+# 超时后由 systemd 清理整个 cgroup，避免遗留托盘，也不用 process 模式留下子进程。
+TimeoutStopSec=20s
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

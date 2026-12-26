@@ -1,0 +1,9 @@
+# gitleaks 配置：仅放行经人工确认的假阳性，其余一律照常报告。
+title = "vialync gitleaks config"
+
+[[allowlists]]
+description = "公开信任锚与访问密钥字符表不是秘密：roots.go 存放 Ed25519 根公钥（公开材料），accesskey.go 存放生成密钥用的字符表。"
+paths = [
+  '''core/cpcert/roots.go''',
+  '''agent/internal/agent/accesskey.go''',
+]

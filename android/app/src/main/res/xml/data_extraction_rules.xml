@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ backup / device-migration rules.
+  Some OEM device-to-device (D2D) migrations do not fully honor allowBackup=false,
+  so filesDir is excluded explicitly here as a second line of defense. The machine
+  identity (Noise keypair), account token and forward store must never be copied
+  to another device: a new device should generate its own identity and re-pair.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="." />
+    </device-transfer>
+</data-extraction-rules>

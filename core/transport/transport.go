@@ -982,62 +982,16 @@ func DialP2P(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr, tlsC
 	return sc, nil
 }
 
-// ResolveRelayHint splits a CP-delivered relay hint into the actual dial address, the relay identity bound
-// into the signed ticket, and the optional join token. The dial address may replace a co-located DNS name
-// with the CP connection's remote IP; ticketRelay deliberately retains the original host:port. V2 tickets
-// are issued for that public relay name, and validating them against the IP dial target would reject every
-// hostname-based relay after the DNS-acceleration rewrite. Callers must pass ticketRelay, not dialAddr, to
+// ResolveRelayHint splits a CP-delivered relay hint into the dial address, the relay identity bound into
+// the signed ticket, and the optional join token. A hostname relay may live on a different server from
+// the Control Plane (multi-relay / domain-based deployments), so the host is deliberately preserved and
+// resolved through the normal relay dial path. Replacing it with the CP connection IP would mispoint the
+// client at the CP host and break every relay whose domain resolves elsewhere. Callers must pass
+// ticketRelay (the original host:port), not any IP literal resolved for dialing, to
 // relayticket.Ticket.ValidateLocalBinding.
-func ResolveRelayHint(hint string, cpConn *SecureConn) (dialAddr, ticketRelay, joinToken string) {
+func ResolveRelayHint(hint string, _ *SecureConn) (dialAddr, ticketRelay, joinToken string) {
 	relayAddr, joinToken := sessionid.SplitRelayHint(hint)
-	return ReplaceHostWithConnAddr(relayAddr, cpConn), relayAddr, joinToken
-}
-
-// ReplaceHostWithConnAddr replaces the host part of addr with the remote IP of the established connection.
-//
-// Used for the Relay scenario: the CP and Relay are deployed on the same server (the same process), the
-// client (CLI/Agent) has already connected to the CP (remote IP known), so when connecting to the Relay we
-// can reuse that IP to avoid domain name resolution. This sidesteps connection failures caused by slow or
-// dead DNS (e.g. systemd-resolved's slow upstream after a WiFi switch).
-//
-// addr has the form "host:port" (e.g. "vialync.cn:4243"); only the host is replaced, the port is kept.
-// When conn cannot provide a valid IP or addr is invalid, addr is returned unchanged (falling back to DNS).
-func ReplaceHostWithConnAddr(addr string, conn *SecureConn) string {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return addr
-	}
-	// The host is already an IP literal (e.g. self-hosted relay 203.0.113.10:4243): there is no need and
-	// it must not be overwritten with the CP's IP. Because the CP and a self-hosted relay may not be on the
-	// same machine, replacing would mispoint the relay at the CP's IP, causing the client to connect to the
-	// wrong address / fail to connect (the self-hosted relay side sees no connection logs at all). Only a
-	// domain host needs the DNS acceleration.
-	if net.ParseIP(host) != nil {
-		return addr
-	}
-	if conn == nil {
-		return addr
-	}
-	remote := conn.RemoteAddr()
-	if remote == nil {
-		return addr
-	}
-
-	var ip string
-	switch v := remote.(type) {
-	case *net.UDPAddr:
-		ip = v.IP.String()
-	case *net.TCPAddr:
-		ip = v.IP.String()
-	default:
-		return addr
-	}
-
-	// Filter invalid IPs (wildcard/empty), otherwise fall back to domain resolution
-	if ip == "" || ip == "0.0.0.0" || ip == "::" {
-		return addr
-	}
-	return net.JoinHostPort(ip, port)
+	return relayAddr, relayAddr, joinToken
 }
 
 // DialRelay dials the Relay server, returning the raw stream (no Noise handshake).

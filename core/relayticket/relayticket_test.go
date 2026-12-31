@@ -196,6 +196,94 @@ func TestDecodeAndValidateLocalBinding(t *testing.T) {
 	}
 }
 
+// TestDecodeSkipsLocalClockWindow verifies that an endpoint whose local clock is rolled back (or ahead)
+// still decodes and binds a validly signed ticket, while the relay's Verify keeps enforcing iat/exp on its own clock.
+func TestDecodeSkipsLocalClockWindow(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	signUnchecked := func(tk Ticket) []byte {
+		tk.Version = Version
+		tk.KeyID = "k1"
+		payload, merr := json.Marshal(tk)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		sig := ed25519.Sign(priv, append([]byte(domain), payload...))
+		out := make([]byte, 0, headerLen+len(payload)+sigLen)
+		out = append(out, magic...)
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(payload)))
+		out = append(out, l[:]...)
+		out = append(out, payload...)
+		out = append(out, sig...)
+		return out
+	}
+
+	// Endpoint clock is 7 months behind the CP (ticket iat looks far in the future locally).
+	rolledBackLocal := testTicket(now)
+	rolledBackLocal.IssuedAt = now.Add(210 * 24 * time.Hour).Unix()
+	rolledBackLocal.ExpiresAt = now.Add(210*24*time.Hour + 2*time.Minute).Unix()
+	rawFutureIAT := signUnchecked(rolledBackLocal)
+
+	decoded, err := Decode(rawFutureIAT)
+	if err != nil {
+		t.Fatalf("Decode must accept ticket whose iat is ahead of local clock: %v", err)
+	}
+	if err := decoded.ValidateLocalBinding(RoleInitiator, rolledBackLocal.Session, rolledBackLocal.Relay, rolledBackLocal.PeerKey); err != nil {
+		t.Fatalf("local binding must still pass: %v", err)
+	}
+	if _, err := Verify(pub, rawFutureIAT, now, Options{}); err == nil {
+		t.Fatal("relay Verify must still reject an iat far in the future relative to relay clock")
+	}
+
+	// Endpoint clock is ahead (ticket looks already expired locally).
+	fastLocal := testTicket(now)
+	fastLocal.IssuedAt = now.Add(-24 * time.Hour).Unix()
+	fastLocal.ExpiresAt = fastLocal.IssuedAt + 120
+	rawExpiredLocal := signUnchecked(fastLocal)
+	if _, err := Decode(rawExpiredLocal); err != nil {
+		t.Fatalf("Decode must not reject based on local wall-clock expiry: %v", err)
+	}
+	if _, err := Verify(pub, rawExpiredLocal, now, Options{}); err == nil {
+		t.Fatal("relay Verify must still reject an expired ticket relative to relay clock")
+	}
+
+	// Structural violations must still be rejected by Decode.
+	for name, mutate := range map[string]func(*Ticket){
+		"exp not after iat": func(tk *Ticket) { tk.ExpiresAt = tk.IssuedAt },
+		"ttl over max":      func(tk *Ticket) { tk.ExpiresAt = tk.IssuedAt + int64((MaxTTL+time.Minute)/time.Second) },
+		"missing iat":       func(tk *Ticket) { tk.IssuedAt = 0 },
+		"missing exp":       func(tk *Ticket) { tk.ExpiresAt = 0 },
+		"bad version":       func(tk *Ticket) { tk.Version = 99 },
+		"bad peer key":      func(tk *Ticket) { tk.PeerKey = make([]byte, 31) },
+	} {
+		tk := testTicket(now)
+		mutate(&tk)
+		if tk.Version != Version {
+			payload, _ := json.Marshal(tk)
+			sig := ed25519.Sign(priv, append([]byte(domain), payload...))
+			raw := make([]byte, 0, headerLen+len(payload)+sigLen)
+			raw = append(raw, magic...)
+			var l [4]byte
+			binary.BigEndian.PutUint32(l[:], uint32(len(payload)))
+			raw = append(raw, l[:]...)
+			raw = append(raw, payload...)
+			raw = append(raw, sig...)
+			if _, err := Decode(raw); err == nil {
+				t.Fatalf("%s: Decode should still reject structural violation", name)
+			}
+			continue
+		}
+		if _, err := Decode(signUnchecked(tk)); err == nil {
+			t.Fatalf("%s: Decode should still reject structural violation", name)
+		}
+	}
+}
+
 func TestVerifyRejectsStructuralViolations(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

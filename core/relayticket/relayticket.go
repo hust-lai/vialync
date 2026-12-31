@@ -159,6 +159,11 @@ func Verify(pub ed25519.PublicKey, raw []byte, now time.Time, opts Options) (Tic
 // Decode parses a ticket WITHOUT verifying its signature. It is only for a party that already received the
 // raw ticket over an authenticated channel (an endpoint gets it from the CP over Noise, which is trusted), and
 // only to check that the ticket was issued for THIS endpoint. Use Verify for any admission decision.
+//
+// Decode deliberately does NOT compare iat/exp against the endpoint's local wall clock. Some endpoint devices
+// run with a deliberately rolled-back clock (and clocks that jump between epochs); their local "now" says
+// nothing about when the CP issued the ticket. The authoritative validity window is enforced by the relay's
+// Verify using the relay server's clock, so an expired ticket still cannot be admitted anywhere.
 func Decode(raw []byte) (Ticket, error) {
 	var t Ticket
 	payload, _, err := decodePayload(raw)
@@ -168,7 +173,7 @@ func Decode(raw []byte) (Ticket, error) {
 	if err := json.Unmarshal(payload, &t); err != nil {
 		return t, fmt.Errorf("relayticket: decode: %w", err)
 	}
-	if err := validateFields(t, time.Now(), Options{}); err != nil {
+	if err := validateStructure(t, Options{}); err != nil {
 		return t, err
 	}
 	return t, nil
@@ -193,8 +198,25 @@ func (t Ticket) ValidateLocalBinding(role Role, session, relay string, peerKey [
 	return nil
 }
 
-// validateFields enforces the structural and temporal contract shared by Sign and Verify.
+// validateFields enforces the structural and temporal contract shared by Sign and Verify (both run on
+// server-side clocks: the CP issuer and the relay verifier).
 func validateFields(t Ticket, now time.Time, opts Options) error {
+	if err := validateStructure(t, opts); err != nil {
+		return err
+	}
+	iat := time.Unix(t.IssuedAt, 0)
+	exp := time.Unix(t.ExpiresAt, 0)
+	if iat.After(now.Add(ClockSkew)) {
+		return errors.New("relayticket: issued in the future")
+	}
+	if !exp.After(now) {
+		return errors.New("relayticket: expired")
+	}
+	return nil
+}
+
+// validateStructure enforces the wall-clock-independent contract shared by Sign, Verify and Decode.
+func validateStructure(t Ticket, opts Options) error {
 	if t.Version != Version {
 		return fmt.Errorf("relayticket: unsupported version %d", t.Version)
 	}
@@ -226,12 +248,6 @@ func validateFields(t Ticket, now time.Time, opts Options) error {
 	}
 	iat := time.Unix(t.IssuedAt, 0)
 	exp := time.Unix(t.ExpiresAt, 0)
-	if iat.After(now.Add(ClockSkew)) {
-		return errors.New("relayticket: issued in the future")
-	}
-	if !exp.After(now) {
-		return errors.New("relayticket: expired")
-	}
 	if !exp.After(iat) {
 		return errors.New("relayticket: expiry not after issue time")
 	}

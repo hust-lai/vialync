@@ -85,19 +85,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "{#MyAppExe}"; DestDir: "{app}"; DestName: "{#MyAppName}.exe"; Flags: ignoreversion
 
 [Run]
-; 安装核心动作：以管理员调用现有 install 逻辑,完成系统服务/机器级 PATH（exe 即 {app} 那一份,
-; 服务/PATH 都指向 Program Files,不再复制稳定副本到 %ProgramData%）。直接以 {app}\vialync.exe 作为
-; [Run] 目标（Inno 会自动用引号包住带空格的 {app} 路径）,比之前套一层 cmd /c ... > install.log
-; 更可靠 —— 旧写法在某种路径下 {app} 含空格时,cmd 引号展开失败会让 install 静默不执行,
-; install.log 为空且服务没装上,而向导仍显示成功。同步等待 install 完全退出。
-; 是否真的装上了服务,由 [Code] CurStepChanged(ssPostInstall) 用 sc.exe 独立校验并写 install.log。
-; runhidden 隐藏 install 的控制台窗口,避免安装向导里闪一个黑窗。早期曾出现"向导点击 Install 后自动退出、
-; 无完成页、服务/install.log 全无"——但那不是 runhidden 造成,而是 agent 的 cleanupLingeringVialync 用
-; `Name like 'vialync%'` 枚举进程时,把本安装向导(vialync-setup-*.exe)也匹配进去并 taskkill /T 连树杀掉,
-; 连带杀掉了向导和 install 子进程。该过滤已收紧为精确 Name='vialync.exe'(见 tray_managed_windows.go),故
-; runhidden 可安全保留,install 仍能跑完并正常进入完成页。
-Filename: "{app}\{#MyAppName}.exe"; Parameters: "install"; \
-  StatusMsg: "Installing system service (vialyncd) and registering PATH..."; Flags: runhidden
+; 安装核心动作（{app}\vialync.exe install）改在 [Code] CurStepChanged(ssPostInstall) 中用 Exec 执行：
+; [Run] 默认忽略被调程序的退出码，一旦 vialync install 失败，静默安装会假装成功并退出 0。
+; 放在 CurStepChanged 里同步等待并拿到 ResultCode，配合服务与机器级 PATH 校验，失败时静默模式直接 Abort
+; 返回非零退出码，供外层 install.ps1 / CI 准确判失败。
 
 ; 装完立即在当前会话拉起托盘（否则要等下次登录 HKCU Run 才出现）。tray 认识服务模式
 ; (serviceInstalled→不重复拉起 agent),仅显示图标/状态。
@@ -129,29 +120,108 @@ var
   InstallOK: Boolean;
   SSHDOK: Boolean;
 
-// CurStepChanged (installer side) verifies, after files are placed, that `vialync install` (the [Run] step)
-// actually took effect: run `sc.exe query vialyncd`. Exit 0 = the system service is present. If it is absent,
-// the silent install-failure bug — where the service never gets installed yet Inno reports success — is
-// caught: it is recorded in install.log and the finished page shows a warning instead of a false success.
+function TrimTrailingSlash(S: String): String;
+begin
+  S := Trim(S);
+  while (Length(S) > 3) and (Copy(S, Length(S), 1) = '\') do
+    Delete(S, Length(S), 1);
+  Result := Uppercase(S);
+end;
+
+// IsDirInMachinePath checks whether Dir is listed as an entry in the machine-level PATH value in HKLM.
+function IsDirInMachinePath(Dir: String): Boolean;
+var
+  PathStr, Rest, Item, Want: String;
+  P: Integer;
+begin
+  Result := False;
+  Want := TrimTrailingSlash(Dir);
+  if Want = '' then
+    Exit;
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', PathStr) then
+    Exit;
+  Rest := PathStr + ';';
+  while Rest <> '' do
+  begin
+    P := Pos(';', Rest);
+    Item := Copy(Rest, 1, P - 1);
+    Delete(Rest, 1, P);
+    if Trim(Item) <> '' then
+    begin
+      if TrimTrailingSlash(Item) = Want then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+// CurStepChanged (installer side) runs `vialync install` synchronously and verifies that it actually took
+// effect: exit code 0, {app}\vialync.exe present, `sc.exe query vialyncd` succeeds, and {app} is present in
+// machine-level PATH. Silent installs ABORT (non-zero exit code to caller) on any failure so callers such as
+// install.ps1 never report success on a half-installed machine.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  LogPath, AppDir, StatusStr: String;
-  ResultCode: Integer;
+  LogPath, AppDir, ExePath, StatusStr, ErrPath, Detail, CommonDataDir: String;
+  ResultCode, InstallRC: Integer;
+  PathOK: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
   LogPath := AddBackslash(AppDir) + 'install.log';
+  ExePath := AddBackslash(AppDir) + 'vialync.exe';
+  CommonDataDir := ExpandConstant('{commonappdata}\Vialync');
+  ErrPath := AddBackslash(CommonDataDir) + 'install-error.log';
   if CurStep = ssPostInstall then
   begin
-    Exec('sc.exe', 'query vialyncd', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    InstallOK := (ResultCode = 0);
-    if InstallOK then
-      StatusStr := 'service installed'
+    InstallRC := 0;
+    if FileExists(ExePath) then
+    begin
+      if not Exec(ExePath, 'install', AppDir, SW_HIDE, ewWaitUntilTerminated, InstallRC) then
+      begin
+        if InstallRC = 0 then
+          InstallRC := -1;
+      end;
+    end
     else
-      StatusStr := 'SERVICE NOT INSTALLED';
+      InstallRC := -1;
+    SaveStringToFile(LogPath,
+      '[vialync] setup post-install: vialync install exit ' + IntToStr(InstallRC) + #13#10,
+      False);
+
+    Exec('sc.exe', 'query vialyncd', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    PathOK := IsDirInMachinePath(AppDir);
+    InstallOK := (InstallRC = 0) and (ResultCode = 0) and PathOK;
+    if InstallOK then
+      StatusStr := 'service installed and machine PATH registered'
+    else
+      StatusStr := 'INSTALL INCOMPLETE';
     SaveStringToFile(LogPath,
       '[vialync] setup post-install check: sc.exe query vialyncd -> exit ' + IntToStr(ResultCode) +
+      ', machine PATH registered -> ' + IntToStr(Ord(PathOK)) +
       ' (' + StatusStr + ')' + #13#10,
       True);
+
+    if not InstallOK then
+    begin
+      Detail := '[vialync] install failure: vialync install exit=' + IntToStr(InstallRC) +
+        ', sc.exe query exit=' + IntToStr(ResultCode) +
+        ', machine PATH registered=' + IntToStr(Ord(PathOK)) + #13#10 +
+        'Run an elevated command to retry: "' + ExePath + '" install' + #13#10;
+      SaveStringToFile(LogPath, Detail, True);
+      // Write outside {app} as well: a silent Abort may roll back {app} files, but install.ps1 still reads this.
+      ForceDirectories(CommonDataDir);
+      SaveStringToFile(ErrPath, Detail, False);
+
+      if WizardSilent then
+      begin
+        Abort;
+      end;
+    end
+    else if FileExists(ErrPath) then
+    begin
+      DeleteFile(ErrPath);
+    end;
 
     // vialync only tunnels TCP to the local SSH server; Windows does not enable OpenSSH Server by default.
     // Detect whether sshd is actually RUNNING so the finished page does not promise "reachable over SSH"
@@ -299,8 +369,8 @@ begin
     begin
       if not InstallOK then
         WizardForm.FinishedLabel.Caption :=
-          'WARNING: the "vialyncd" service was NOT installed.' + #13#10 + #13#10 +
-          'The service-install step (vialync install) did not take effect during setup.' + #13#10 +
+          'WARNING: vialync service or machine PATH installation was NOT completed.' + #13#10 + #13#10 +
+          'The post-install step (vialync install) or its verification (service / machine PATH) failed.' + #13#10 +
           'Check "' + ExpandConstant('{app}') + '\install.log" for details, or re-run the installer.' + #13#10 +
           'You can also install it from an Administrator prompt:' + #13#10 +
           '"' + ExpandConstant('{app}') + '\vialync.exe" install'

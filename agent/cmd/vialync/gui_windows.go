@@ -401,19 +401,58 @@ func purgeWindowsMachineData() []string {
 	return removed
 }
 
+const machineEnvironmentSubkey = `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
+
 // ensureMachinePath appends dir to the machine-wide PATH (HKLM\SYSTEM\CurrentControlSet\Control\Session
 // Manager\Environment\Path), idempotently. Writing the machine PATH is what makes `vialync` reachable from
 // EVERY user account (matching the system-service / machine-level install model). Requires Administrator.
-func ensureMachinePath(dir string) {
+// A failure here MUST fail the install rather than silently continuing: otherwise the user ends up with
+// a service that cannot find `vialync` in any shell.
+func ensureMachinePath(dir string) error {
 	if dir == "" {
-		return
+		return errors.New("安装目录为空，无法写入机器级 PATH")
 	}
 	if err := appendToEnvironmentPath(registry.LOCAL_MACHINE, dir); err != nil {
-		log.Warn("machine PATH update skipped", zap.Error(err))
-		return
+		return err
+	}
+	// Verify the entry actually landed in HKLM before reporting success.
+	cur, err := readRegistryPath(registry.LOCAL_MACHINE)
+	if err != nil {
+		return fmt.Errorf("回读机器级 PATH 失败：%w", err)
+	}
+	if !pathListContains(cur, dir) {
+		return errors.New("机器级 PATH 回读校验未找到安装目录")
 	}
 	// Notify running processes (Explorer et al.) to pick up the new environment.
+	// (Termius / Electron shells do not refresh their own env on WM_SETTINGCHANGE; a fresh PowerShell started
+	// from Explorer does.)
 	_ = broadcastEnvironmentChange()
+	return nil
+}
+
+// readRegistryPath reads Path from the top-level Environment key of root.
+func readRegistryPath(root registry.Key) (string, error) {
+	k, err := registry.OpenKey(root, machineEnvironmentSubkey, registry.QUERY_VALUE)
+	if err != nil {
+		return "", err
+	}
+	defer k.Close()
+	cur, _, err := k.GetStringValue("Path")
+	if err == registry.ErrNotExist {
+		return "", nil
+	}
+	return cur, err
+}
+
+func pathListContains(cur, dir string) bool {
+	cleanDir := strings.TrimRight(strings.TrimSpace(dir), `\`)
+	for _, p := range strings.Split(cur, ";") {
+		p = strings.TrimRight(strings.TrimSpace(p), `\`)
+		if p != "" && strings.EqualFold(p, cleanDir) {
+			return true
+		}
+	}
+	return false
 }
 
 // removeMachinePath removes dir from the machine-wide PATH, idempotently (inverse of ensureMachinePath).
@@ -507,12 +546,17 @@ func elevateUninstall() {
 
 // appendToEnvironmentPath adds dir to the top-level Environment Path under the given root, idempotently.
 func appendToEnvironmentPath(root registry.Key, dir string) error {
-	k, err := registry.OpenKey(root,
-		`SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
+	return appendToRegistryPathUnder(root, machineEnvironmentSubkey, dir)
+}
+
+// appendToRegistryPathUnder appends dir to Path under root\subkey, writing REG_EXPAND_SZ so existing
+// %SystemRoot% / %ProgramFiles% entries keep expanding in child processes. (Plain SetStringValue would
+// convert Path to REG_SZ and break variable expansion across the whole system PATH.)
+func appendToRegistryPathUnder(root registry.Key, subkey, dir string) error {
+	k, err := registry.OpenKey(root, subkey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		var createErr error
-		k, _, createErr = registry.CreateKey(root,
-			`SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
+		k, _, createErr = registry.CreateKey(root, subkey, registry.QUERY_VALUE|registry.SET_VALUE)
 		if createErr != nil {
 			return createErr
 		}
@@ -522,22 +566,32 @@ func appendToEnvironmentPath(root registry.Key, dir string) error {
 	if err != nil && err != registry.ErrNotExist {
 		return err
 	}
-	for _, p := range strings.Split(cur, ";") {
-		if strings.EqualFold(strings.TrimSpace(p), dir) {
-			return nil // already on PATH
+	if pathListContains(cur, dir) {
+		// Even if already present, do not downgrade type here; if Path was previously REG_SZ with %VAR%
+		// tokens, rewrite it as REG_EXPAND_SZ so expansion works.
+		_, valType, gerr := k.GetValue("Path", nil)
+		if gerr != nil {
+			return gerr
 		}
+		if valType == registry.EXPAND_SZ {
+			return nil // already on PATH with expandable type
+		}
+		return k.SetExpandStringValue("Path", cur)
 	}
 	newPath := dir
-	if cur != "" {
+	if strings.TrimSpace(cur) != "" {
 		newPath = strings.TrimRight(cur, ";") + ";" + dir
 	}
-	return k.SetStringValue("Path", newPath)
+	return k.SetExpandStringValue("Path", newPath)
 }
 
 // removeFromEnvironmentPath removes dir from the top-level Environment Path under the given root.
 func removeFromEnvironmentPath(root registry.Key, dir string) error {
-	k, err := registry.OpenKey(root,
-		`SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
+	return removeFromRegistryPathUnder(root, machineEnvironmentSubkey, dir)
+}
+
+func removeFromRegistryPathUnder(root registry.Key, subkey, dir string) error {
+	k, err := registry.OpenKey(root, subkey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return nil // nothing to clean
 	}
@@ -549,18 +603,19 @@ func removeFromEnvironmentPath(root registry.Key, dir string) error {
 	removed := false
 	var kept []string
 	for _, p := range strings.Split(cur, ";") {
-		if strings.EqualFold(strings.TrimSpace(p), dir) {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" && pathListContains(trimmed, dir) {
 			removed = true
 			continue
 		}
-		if strings.TrimSpace(p) != "" {
+		if trimmed != "" {
 			kept = append(kept, p)
 		}
 	}
 	if !removed {
 		return nil
 	}
-	return k.SetStringValue("Path", strings.Join(kept, ";"))
+	return k.SetExpandStringValue("Path", strings.Join(kept, ";"))
 }
 
 // broadcastEnvironmentChange sends a WM_SETTINGCHANGE broadcast (0x001A) so running processes refresh their
@@ -610,7 +665,7 @@ func removeUserPath(dir string) {
 	if !removed {
 		return
 	}
-	_ = key.SetStringValue("Path", strings.Join(kept, ";"))
+	_ = key.SetExpandStringValue("Path", strings.Join(kept, ";"))
 }
 
 // ensureUserPath appends dir to the current user's PATH (registry HKCU\Environment\Path), idempotently.
@@ -620,30 +675,7 @@ func ensureUserPath(dir string) {
 	if dir == "" {
 		return
 	}
-	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
-	if err != nil {
-		var createErr error
-		key, _, createErr = registry.CreateKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
-		if createErr != nil {
-			return
-		}
-	}
-	defer key.Close()
-
-	cur, _, err := key.GetStringValue("Path")
-	if err != nil && err != registry.ErrNotExist {
-		return
-	}
-	for _, p := range strings.Split(cur, ";") {
-		if strings.EqualFold(strings.TrimSpace(p), dir) {
-			return // already on PATH
-		}
-	}
-	newPath := dir
-	if cur != "" {
-		newPath = strings.TrimRight(cur, ";") + ";" + dir
-	}
-	_ = key.SetStringValue("Path", newPath)
+	_ = appendToRegistryPathUnder(registry.CURRENT_USER, `Environment`, dir)
 }
 
 // trayRunning reports whether a tray companion is alive: the tray.pid record must point at a LIVE
@@ -1077,7 +1109,9 @@ func installWindowsMachine(baseURL, mirror string) bool {
 		failf("为所有用户授予数据目录访问权限失败：%v", err)
 	}
 	// Machine-wide PATH: reachable from every user account, pointing at the Program Files install dir.
-	ensureMachinePath(installDir)
+	if err := ensureMachinePath(installDir); err != nil {
+		failf("写入全机器级 PATH 失败：%v", err)
+	}
 
 	// Bound a best-effort migration of the legacy dual-dir model: remove the leftover ProgramData exe copy (the
 	// old service/PATH already pointed there). Non-fatal — a failure leaves a stale extra file the user can delete.

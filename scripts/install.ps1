@@ -125,6 +125,21 @@ if ($auth.Unsigned) {
     Write-Host 'Authenticode 签名验证通过。'
 }
 
+function Get-InstallDiagnostics {
+    param([string]$InstallDir)
+    $parts = @()
+    foreach ($logPath in @((Join-Path $InstallDir 'install.log'), (Join-Path $env:ProgramData 'Vialync\install-error.log'))) {
+        if ($logPath -and (Test-Path $logPath)) {
+            try {
+                $content = Get-Content -Path $logPath -Raw -ErrorAction Stop
+                if ($content) { $parts += "[$logPath]`n$content" }
+            } catch { }
+        }
+    }
+    if ($parts.Count -eq 0) { return '（未找到安装诊断日志 install.log / install-error.log）' }
+    return ($parts -join "`n")
+}
+
 Write-Host '正在安装（如出现 UAC 提示请选择“是”）…'
 try {
     $p = Start-Process -FilePath $out `
@@ -134,25 +149,69 @@ try {
     throw "安装程序未能启动：$($_.Exception.Message)"
 }
 
+$pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$installDir = Join-Path $pf 'Vialync'
+$exe = Join-Path $installDir 'vialync.exe'
+
 if ($p.ExitCode -ne 0) {
-    throw "安装程序退出码 $($p.ExitCode)。可重新运行本命令，或使用下载页的 setup.exe 手动安装。"
+    $diag = Get-InstallDiagnostics $installDir
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    throw "安装程序未完成（退出码 $($p.ExitCode)），安装已中止并回滚。`n$diag`n请在管理员终端中重新运行本安装命令或手动运行下载的 setup.exe 重试。"
 }
 
 Remove-Item $out -Force -ErrorAction SilentlyContinue
+
+# 装后自检：不信任 setup.exe 的退出码本身。即使旧版安装器忽略了内部 `vialync install` 的失败，
+# 也必须在这里拦住，绝不能打印“安装完成”让用户去运行一个不存在的命令。
+$failures = @()
+if (-not (Test-Path $exe)) {
+    $failures += "安装文件不存在：$exe"
+}
+
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+$wantDir = $installDir.TrimEnd('\')
+$pathOk = $false
+foreach ($entry in ($machinePath -split ';')) {
+    $entry = $entry.Trim().TrimEnd('\')
+    if ($entry -and $entry.Equals($wantDir, [StringComparison]::OrdinalIgnoreCase)) {
+        $pathOk = $true
+        break
+    }
+}
+if (-not $pathOk) {
+    $failures += "机器级 PATH 未包含安装目录：$installDir"
+}
+
+$scProc = Start-Process -FilePath 'sc.exe' -ArgumentList 'query', 'vialyncd' -WindowStyle Hidden -Wait -PassThru
+$svcOk = ($scProc.ExitCode -eq 0)
+if (-not $svcOk) {
+    $failures += '系统服务 vialyncd 未注册'
+}
+
+if ($failures.Count -gt 0) {
+    $diag = Get-InstallDiagnostics $installDir
+    throw ("vialync 安装未完成，检测到以下问题：`n  - " + ($failures -join "`n  - ") + "`n`n$diag`n`n" +
+        "修复方法：以管理员身份打开 PowerShell，运行 `"$exe`" install 后重新执行 `vialync status`。")
+}
+
+# 刷新当前会话的 PATH，让用户在运行脚本的这同一个窗口里就能直接使用 vialync（无需重开窗口）。
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$env:Path = if ($userPath) { $machinePath.TrimEnd(';') + ';' + $userPath } else { $machinePath }
 
 # 静默安装会跳过安装器里的托盘步骤（[Run] 的托盘带 skipifsilent），这里由「当前、非提升的」
 # PowerShell 会话拉起托盘，与交互安装后的效果一致；tray.pid 单实例守卫会避免重复启动。
 # 必须走 tray-autostart 而不是直接 `tray`：后者是控制台子系统程序，Start-Process 会给它分配一个
 # 控制台窗口，用户关掉那个窗口就等于杀掉托盘。tray-autostart 用 CREATE_NO_WINDOW 重启一次后立即退出，
 # 托盘进程不挂在任何控制台上，与登录自启动（HKCU Run）完全一致。
-$pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-$exe = Join-Path $pf 'Vialync\vialync.exe'
 if (Test-Path $exe) {
     try { Start-Process -FilePath $exe -ArgumentList 'tray-autostart' -WindowStyle Hidden | Out-Null } catch { }
 }
 
 Write-Host ''
 Write-Host "vialync $verNum 安装完成。" -ForegroundColor Green
-Write-Host '下一步（若提示找不到 vialync，请重新打开一个终端窗口）：'
+Write-Host "安装位置：$exe（已加入机器级 PATH，并刷新当前窗口 PATH）"
+Write-Host '下一步：'
 Write-Host '  vialync login     # 登录账号'
 Write-Host '  vialync devices   # 查看设备与在线状态'
+Write-Host '提示：若在 Termius / VS Code 等内置终端中其他窗口仍提示找不到 vialync，是因为宿主进程缓存了旧环境变量，' -ForegroundColor Yellow
+Write-Host '      需完全退出宿主程序（含托盘图标）后再重新打开。普通 PowerShell 新窗口无此问题。' -ForegroundColor Yellow

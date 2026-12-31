@@ -6,7 +6,7 @@ require (
 	github.com/flynn/noise v1.1.0
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gogpu/systray v0.2.8
-	github.com/hust-lai/vialync/core v0.0.0-20261226034505-63ed734943bb
+	github.com/hust-lai/vialync/core v0.0.0-20261231125447-f51ffdf45449
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/quic-go/quic-go v0.61.0
 	github.com/spf13/cobra v1.10.2

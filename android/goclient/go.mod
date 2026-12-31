@@ -4,8 +4,8 @@ go 1.26.12
 
 require (
 	github.com/flynn/noise v1.1.0
-	github.com/hust-lai/vialync/agent v0.0.0-20261226035545-d7c7969f354f
-	github.com/hust-lai/vialync/core v0.0.0-20261226034505-63ed734943bb
+	github.com/hust-lai/vialync/agent v0.0.0-20261231125713-698b57cf3992
+	github.com/hust-lai/vialync/core v0.0.0-20261231125447-f51ffdf45449
 	github.com/pion/stun/v3 v3.1.7
 	go.uber.org/zap v1.28.0
 	google.golang.org/protobuf v1.36.12
